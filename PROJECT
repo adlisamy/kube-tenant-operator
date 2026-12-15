@@ -8,4 +8,13 @@ layout:
 - go.kubebuilder.io/v4
 projectName: kube-tenant-operator
 repo: github.com/adlisamy/kube-tenant-operator
+resources:
+- api:
+    crdVersion: v1
+  controller: true
+  domain: learn.dev
+  group: platform
+  kind: Tenant
+  path: github.com/adlisamy/kube-tenant-operator/api/v1alpha1
+  version: v1alpha1
 version: "3"

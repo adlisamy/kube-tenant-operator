@@ -1,0 +1,9 @@
+apiVersion: platform.learn.dev/v1alpha1
+kind: Tenant
+metadata:
+  labels:
+    app.kubernetes.io/name: kube-tenant-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: tenant-sample
+spec:
+  foo: test

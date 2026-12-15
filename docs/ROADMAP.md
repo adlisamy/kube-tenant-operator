@@ -126,7 +126,6 @@ Each phase lists the **goal**, **Go skills**, **operator skills**, **done when**
   4. Then scaffold the real project from inside `kube-tenant-operator/` (the `docs/` folder is already there; current Kubebuilder only warns about a non-empty directory): `kubebuilder init --domain learn.dev --repo github.com/<you>/kube-tenant-operator`; `kubebuilder create api --group platform --version v1alpha1 --kind Tenant --namespaced=false`. Add golangci-lint, a GitHub Actions workflow running lint + test, and Renovate/Dependabot.
 - **Done when:** you can explain every file in `cmd/main.go` and the generated controller, and `make test` is green on CI for the empty Tenant project.
 - **Lesson prompts:** What does the Manager own? What happens between `kubectl apply` and my `Reconcile` being called? Which generated files should I never edit by hand?
-
 ### Phase 1 — API design first (2–3 days)
 - **Goal:** a reviewed `Tenant` API before writing any controller logic.
 - **Do:** define `TenantSpec`/`TenantStatus`; add markers: `+kubebuilder:validation:*`, CEL rules (`+kubebuilder:validation:XValidation`), e.g. making `environments` entries DNS-1123 and limiting their number; `+kubebuilder:printcolumn`; `+kubebuilder:subresource:status`; use `[]metav1.Condition` with `+listType=map`, `+listMapKey=type`.
