@@ -1,0 +1,53 @@
+# Binaries and build output
+bin/
+dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Go test binaries, coverage and profiles
+*.test
+*.out
+cover.out
+coverage.*
+*.prof
+
+# Go workspace file (local only)
+go.work
+go.work.sum
+
+# Vendored dependencies (delete this line if you vendor on purpose)
+vendor/
+
+# Kubebuilder / envtest downloaded tools
+testbin/
+Dockerfile.cross
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+*.kubeconfig
+kubeconfig
+*.pem
+*.key
+*.crt
+.vault-token
+
+# Helm packaged charts and chart dependencies
+charts/*/charts/
+*.tgz
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Scratch
+tmp/
+*.log
