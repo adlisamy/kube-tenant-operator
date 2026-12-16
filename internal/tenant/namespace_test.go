@@ -10,8 +10,9 @@ import (
 )
 
 func TestDesiredNamespaces(t *testing.T) {
+	const name = "payments"
 	tenant := &platformv1alpha1.Tenant{
-		ObjectMeta: metav1.ObjectMeta{Name: "payments", UID: "uid-1234"},
+		ObjectMeta: metav1.ObjectMeta{Name: name, UID: "uid-1234"},
 		Spec: platformv1alpha1.TenantSpec{
 			Environments: []platformv1alpha1.Environment{
 				platformv1alpha1.EnvironmentDev,
@@ -33,7 +34,7 @@ func TestDesiredNamespaces(t *testing.T) {
 		}
 		wantLabels := map[string]string{
 			ManagedByLabel:   "kube-tenant-operator",
-			TenantLabel:      "payments",
+			TenantLabel:      name,
 			EnvironmentLabel: string(tenant.Spec.Environments[i]),
 			"team":           "platform",
 		}

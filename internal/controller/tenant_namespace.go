@@ -209,8 +209,8 @@ func (r *TenantReconciler) updateNamespaceStatus(ctx context.Context, tenant *pl
 // markNamespacesFailed reports a reconcile error in status, where kubectl describe shows it.
 func (r *TenantReconciler) markNamespacesFailed(ctx context.Context, tenant *platformv1alpha1.Tenant, reconcileErr error) error {
 	reason := reasonReconcileFailed
-	var conflict *namespaceConflictError
-	if errors.As(reconcileErr, &conflict) {
+	_, isConflict := errors.AsType[*namespaceConflictError](reconcileErr)
+	if isConflict {
 		reason = reasonNamespaceConflict
 	}
 	r.event(tenant, corev1.EventTypeWarning, reason, "Reconcile", reconcileErr.Error())
