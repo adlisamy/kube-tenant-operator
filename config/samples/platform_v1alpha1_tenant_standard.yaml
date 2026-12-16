@@ -1,0 +1,22 @@
+# Standard team: two environments, a quota and tags.
+# Creates: sample-standard-dev and sample-standard-staging, each with
+# RoleBinding, ResourceQuota, LimitRange, NetworkPolicy and the tags as labels.
+apiVersion: platform.learn.dev/v1alpha1
+kind: Tenant
+metadata:
+  labels:
+    app.kubernetes.io/name: kube-tenant-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: sample-standard
+spec:
+  owners:
+    - kind: Group
+      name: standard-admins
+  environments: ["dev", "staging"]
+  quota:
+    cpu: "2"
+    memory: 4Gi
+    pods: 20
+  tags:
+    cost-center: "cc-1234"
+    team: standard

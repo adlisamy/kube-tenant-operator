@@ -136,7 +136,7 @@ Each phase lists the **goal**, **Go skills**, **operator skills**, **done when**
 
 ### Phase 2 — MVP reconcile: Namespaces + RBAC + Quota (4–5 days)
 - **Goal:** create/update namespaces, RoleBinding (owners → `admin` ClusterRole), and ResourceQuota per environment.
-- **Do:** pure builders in `internal/tenant`; apply with Server-Side Apply; set controller owner references; `Owns(&corev1.Namespace{})` etc.; set `Ready` / `NamespacesReady` conditions; emit Events.
+- **Do:** pure builders in `internal/tenant`; apply with Server-Side Apply; set controller owner references on in-namespace children (not on namespaces, see ADR 0002); `Owns()` for those, `Watches()` for namespaces; set `Ready` / `NamespacesReady` conditions; emit Events.
 - **Best practice:** with SSA, always set a field owner and force ownership of the fields you manage, and send only those fields ([Kubebuilder SSA guide](https://book.kubebuilder.io/reference/server-side-apply)).
 - **Go skills:** table-driven tests, slices/maps helpers, `client.Object` interface, generics for a small `applyAll[T client.Object]` helper (optional).
 - **Done when:** envtest suite covers create, update quota, remove an environment (namespace gets pruned), and a second run of reconcile changes nothing (idempotency).

@@ -1,9 +1,14 @@
+# Minimal setup: one environment, no quota, no integrations.
+# Creates: namespace sample-minimal-dev with a RoleBinding and a default-deny NetworkPolicy.
 apiVersion: platform.learn.dev/v1alpha1
 kind: Tenant
 metadata:
   labels:
     app.kubernetes.io/name: kube-tenant-operator
     app.kubernetes.io/managed-by: kustomize
-  name: tenant-sample
+  name: sample-minimal
 spec:
-  foo: test
+  owners:
+    - kind: User
+      name: alice@example.com
+  environments: ["dev"]

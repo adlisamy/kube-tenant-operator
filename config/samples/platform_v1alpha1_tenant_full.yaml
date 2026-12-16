@@ -1,0 +1,33 @@
+# Full setup: all environments, Argo CD and Vault, namespaces deleted with the tenant.
+# Creates: three namespaces with all per-namespace objects, an AppProject,
+# and a Vault policy plus Kubernetes auth role for kv/tenants/sample-full.
+apiVersion: platform.learn.dev/v1alpha1
+kind: Tenant
+metadata:
+  labels:
+    app.kubernetes.io/name: kube-tenant-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: sample-full
+spec:
+  owners:
+    - kind: Group
+      name: full-admins
+    - kind: ServiceAccount
+      name: ci-deployer
+      namespace: ci
+  environments: ["dev", "staging", "prod"]
+  namespaceDeletionPolicy: Delete
+  networkIsolation: Strict
+  quota:
+    cpu: "8"
+    memory: 16Gi
+    pods: 80
+  argoCD:
+    enabled: true
+    sourceRepos:
+      - https://github.com/example/full-app
+  vault:
+    enabled: true
+    path: kv/tenants/sample-full
+  tags:
+    cost-center: "cc-9999"

@@ -14,7 +14,17 @@ spec:
     singular: tenant
   scope: Cluster
   versions:
-  - name: v1alpha1
+  - additionalPrinterColumns:
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .spec.environments
+      name: Environments
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
     schema:
       openAPIV3Schema:
         description: Tenant is the Schema for the tenants API
@@ -39,10 +49,166 @@ spec:
           spec:
             description: spec defines the desired state of Tenant
             properties:
-              foo:
-                description: foo is an example field of Tenant. Edit tenant_types.go
-                  to remove/update
+              argoCD:
+                description: argoCD configures the Argo CD integration. Disabled when
+                  omitted.
+                properties:
+                  enabled:
+                    description: enabled turns the Argo CD integration on or off.
+                    type: boolean
+                  sourceRepos:
+                    description: sourceRepos are the Git repositories (glob patterns
+                      allowed) the tenant may deploy from.
+                    items:
+                      maxLength: 2048
+                      type: string
+                    maxItems: 20
+                    type: array
+                    x-kubernetes-list-type: set
+                required:
+                - enabled
+                type: object
+                x-kubernetes-validations:
+                - message: sourceRepos is required when Argo CD is enabled
+                  rule: '!self.enabled || (has(self.sourceRepos) && size(self.sourceRepos)
+                    > 0)'
+              environments:
+                description: |-
+                  environments lists the environments of the tenant. Each one becomes a namespace.
+                  The prod environment cannot be removed once added.
+                items:
+                  description: Environment is one tenant environment. Each one becomes
+                    a namespace named <tenant>-<environment>.
+                  enum:
+                  - dev
+                  - staging
+                  - prod
+                  type: string
+                maxItems: 3
+                minItems: 1
+                type: array
+                x-kubernetes-list-type: set
+                x-kubernetes-validations:
+                - message: the prod environment cannot be removed
+                  rule: '!(''prod'' in oldSelf) || (''prod'' in self)'
+              namespaceDeletionPolicy:
+                default: Retain
+                description: namespaceDeletionPolicy says what happens to a namespace
+                  when it is no longer wanted.
+                enum:
+                - Retain
+                - Delete
                 type: string
+              networkIsolation:
+                default: Strict
+                description: networkIsolation sets the network isolation mode.
+                enum:
+                - Strict
+                - None
+                type: string
+              owners:
+                description: owners get admin rights in every tenant namespace.
+                items:
+                  description: |-
+                    TenantOwner is a subject that gets admin rights in every tenant namespace.
+                    It maps directly to a RoleBinding subject.
+                  properties:
+                    kind:
+                      description: 'kind is the subject kind: User, Group or ServiceAccount.'
+                      enum:
+                      - User
+                      - Group
+                      - ServiceAccount
+                      type: string
+                    name:
+                      description: name is the user name, group name or service account
+                        name.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    namespace:
+                      description: namespace of the service account. Only for kind
+                        ServiceAccount.
+                      maxLength: 63
+                      type: string
+                  required:
+                  - kind
+                  - name
+                  type: object
+                  x-kubernetes-validations:
+                  - message: namespace is required for ServiceAccount owners and not
+                      allowed for User or Group
+                    rule: 'self.kind == ''ServiceAccount'' ? (has(self.namespace)
+                      && size(self.namespace) > 0) : !has(self.namespace)'
+                maxItems: 20
+                minItems: 1
+                type: array
+                x-kubernetes-list-map-keys:
+                - kind
+                - name
+                x-kubernetes-list-type: map
+              quota:
+                description: quota defines the resource quota of each tenant namespace.
+                  No quota is created when omitted.
+                properties:
+                  cpu:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: cpu is the total CPU requests allowed per namespace
+                      (requests.cpu), for example "4" or "500m".
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  memory:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: memory is the total memory requests allowed per namespace
+                      (requests.memory), for example "8Gi".
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  pods:
+                    description: pods is the maximum number of pods per namespace.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                type: object
+              tags:
+                additionalProperties:
+                  description: TagValue is a tag value. It follows label value rules.
+                  maxLength: 63
+                  pattern: ^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$
+                  type: string
+                description: |-
+                  tags are free-form labels copied onto every tenant namespace.
+                  Keys follow label name rules without a prefix.
+                maxProperties: 20
+                type: object
+                x-kubernetes-validations:
+                - message: tag keys must be valid label names of at most 63 characters
+                  rule: self.all(k, size(k) <= 63 && k.matches('^[a-z0-9]([-a-z0-9_.]*[a-z0-9])?$'))
+              vault:
+                description: vault configures the Vault integration. Disabled when
+                  omitted.
+                properties:
+                  enabled:
+                    description: enabled turns the Vault integration on or off.
+                    type: boolean
+                  path:
+                    description: path is the secret path the tenant may read, for
+                      example "kv/tenants/payments".
+                    maxLength: 512
+                    pattern: ^[a-zA-Z0-9_-]+(/[a-zA-Z0-9_-]+)*$
+                    type: string
+                required:
+                - enabled
+                type: object
+                x-kubernetes-validations:
+                - message: path is required when Vault is enabled
+                  rule: '!self.enabled || (has(self.path) && size(self.path) > 0)'
+            required:
+            - environments
+            - owners
             type: object
           status:
             description: status defines the observed state of Tenant
@@ -50,13 +216,7 @@ spec:
               conditions:
                 description: |-
                   conditions represent the current state of the Tenant resource.
-                  Each condition has a unique type and reflects the status of a specific aspect of the resource.
-
-                  Standard condition types include:
-                  - "Available": the resource is fully functional
-                  - "Progressing": the resource is being created or updated
-                  - "Degraded": the resource failed to reach or maintain its desired state
-
+                  Types: Ready, NamespacesReady, ArgoProjectReady, VaultReady.
                   The status of each condition is one of True, False, or Unknown.
                 items:
                   description: Condition contains details for one aspect of the current
@@ -116,10 +276,29 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              namespaces:
+                description: namespaces are the namespaces currently managed for this
+                  tenant.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+              observedGeneration:
+                description: observedGeneration is the metadata.generation this status
+                  was computed from.
+                format: int64
+                type: integer
             type: object
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: tenant name must be at most 55 characters so that <name>-staging
+            fits in 63
+          rule: size(self.metadata.name) <= 55
+        - message: tenant name must be a DNS label (lowercase letters, digits and
+            '-')
+          rule: self.metadata.name.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?$')
     served: true
     storage: true
     subresources:

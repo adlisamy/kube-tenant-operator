@@ -1,4 +1,7 @@
 ## Append samples of your project ##
 resources:
 - platform_v1alpha1_tenant.yaml
+- platform_v1alpha1_tenant_standard.yaml
+- platform_v1alpha1_tenant_gitops.yaml
+- platform_v1alpha1_tenant_full.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

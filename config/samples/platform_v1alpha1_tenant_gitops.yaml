@@ -1,0 +1,23 @@
+# GitOps team: standard setup plus an Argo CD AppProject.
+# Creates: the standard objects plus AppProject sample-gitops, limited to the
+# tenant namespaces and to the listed repositories.
+apiVersion: platform.learn.dev/v1alpha1
+kind: Tenant
+metadata:
+  labels:
+    app.kubernetes.io/name: kube-tenant-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: sample-gitops
+spec:
+  owners:
+    - kind: Group
+      name: gitops-admins
+  environments: ["dev", "staging"]
+  quota:
+    cpu: "4"
+    memory: 8Gi
+    pods: 40
+  argoCD:
+    enabled: true
+    sourceRepos:
+      - https://github.com/example/gitops-*

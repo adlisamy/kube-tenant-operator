@@ -18,11 +18,16 @@ package controller
 
 import (
 	"context"
+	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/recorder"
 
 	platformv1alpha1 "github.com/adlisamy/kube-tenant-operator/api/v1alpha1"
 )
@@ -30,27 +35,64 @@ import (
 // TenantReconciler reconciles a Tenant object
 type TenantReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	Scheme   *runtime.Scheme
+	Recorder recorder.EventRecorder
 }
 
 // +kubebuilder:rbac:groups=platform.learn.dev,resources=tenants,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=platform.learn.dev,resources=tenants/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=platform.learn.dev,resources=tenants/finalizers,verbs=update
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
-// Reconcile is part of the main kubernetes reconciliation loop which aims to
-// move the current state of the cluster closer to the desired state.
-// TODO(user): Modify the Reconcile function to compare the state specified by
-// the Tenant object against the actual cluster state, and then
-// perform operations to make the cluster state reflect the state specified by
-// the user.
-//
-// For more details, check Reconcile and its Result here:
-// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.0/pkg/reconcile
+// Reconcile applies Tenant state and releases managed namespaces before deletion.
 func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-	log.Info("reconciling", "name", req.Name)
-	// TODO(user): your logic here
+	var tenant platformv1alpha1.Tenant
+	if err := r.Get(ctx, req.NamespacedName, &tenant); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
 
+	if !tenant.DeletionTimestamp.IsZero() {
+		// Keep the Tenant until its namespaces have been deleted or detached by policy.
+		if !controllerutil.ContainsFinalizer(&tenant, tenantNamespaceFinalizer) {
+			return ctrl.Result{}, nil
+		}
+		pending, err := r.cleanupTenantNamespaces(ctx, &tenant)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if pending {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+
+		before := tenant.DeepCopy()
+		controllerutil.RemoveFinalizer(&tenant, tenantNamespaceFinalizer)
+		// A merge patch replaces the whole finalizers list; the optimistic lock turns a concurrent
+		// change by another controller into a conflict and a retry instead of silently dropping it.
+		if err := r.Patch(ctx, &tenant, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			return ctrl.Result{}, err
+		}
+		r.event(&tenant, corev1.EventTypeNormal, "NamespacesReleased", "Delete", "Handled managed namespaces during Tenant deletion")
+		return ctrl.Result{}, nil
+	}
+
+	// Persist the finalizer before creating children so deletion can honor the cleanup policy.
+	if !controllerutil.ContainsFinalizer(&tenant, tenantNamespaceFinalizer) {
+		before := tenant.DeepCopy()
+		controllerutil.AddFinalizer(&tenant, tenantNamespaceFinalizer)
+		if err := r.Patch(ctx, &tenant, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
+			return ctrl.Result{}, err
+		}
+		// Patch updated tenant in place (new resourceVersion), so we can continue in this pass.
+	}
+
+	if err := r.reconcileNamespaces(ctx, &tenant); err != nil {
+		if statusErr := r.markNamespacesFailed(ctx, &tenant, err); statusErr != nil {
+			logf.FromContext(ctx).Error(statusErr, "Failed to report reconcile error in status")
+		}
+		// Returning the error keeps exponential backoff (capped at about 16 minutes) for conflicts too.
+		return ctrl.Result{}, err
+	}
 	return ctrl.Result{}, nil
 }
 
@@ -58,6 +100,9 @@ func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&platformv1alpha1.Tenant{}).
+		// No Owns(): namespaces carry no owner reference, so garbage collection can never delete them
+		// behind the Retain policy (ADR 0002). Events are mapped back to the Tenant by label instead.
+		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(namespaceToTenant)).
 		Named("tenant").
 		Complete(r)
 }
