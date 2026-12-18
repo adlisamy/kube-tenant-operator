@@ -189,7 +189,8 @@ flowchart TD
 |---|---|---|---|---|---|
 | Namespace | 2 | UID annotation | `Watches` + map | env removed (policy) | `NamespacesReady` |
 | RoleBinding `tenant-owners` | 2 | owner reference | `Owns` | never (one per namespace) | `NamespacesReady` or own |
-| ResourceQuota, LimitRange | 2 | owner reference | `Owns` | `spec.quota` removed | `QuotaReady` (new) |
+| LimitRange `tenant-defaults` | 2 | owner reference | `Owns` | quota sets no CPU/memory | `NamespacesReady` |
+| ResourceQuota `tenant-quota` | 2 | owner reference | `Owns` | `spec.quota` removed | `NamespacesReady` |
 | NetworkPolicy | 3 | owner reference | `Owns` | `networkIsolation: None` | `NetworkReady` (new) |
 | AppProject | 4 | owner reference | `Owns` (unstructured or typed) | `argoCD.enabled: false` | `ArgoProjectReady` |
 | Vault policy + role | 5 | finalizer + status | none (poll with RequeueAfter) | `vault.enabled: false` | `VaultReady` |
@@ -249,6 +250,40 @@ func (r *TenantReconciler) reconcileX(ctx context.Context, t *platformv1alpha1.T
 ```
 
 Then call it from `Reconcile` after `reconcileNamespaces`, set its condition, and recompute `Ready`.
+
+### Variant: owned child (owner reference)
+
+`tenant_quota.go` is the reference implementation; `tenant_limitrange.go` is a copy of it.
+
+```go
+func (r *TenantReconciler) applyX(ctx context.Context, t *platformv1alpha1.Tenant, obj *X) error {
+	var current X
+	err := r.Get(ctx, client.ObjectKeyFromObject(obj), &current)
+	created := apierrors.IsNotFound(err)
+	switch {
+	case created:
+	case err != nil:
+		return err
+	case !metav1.IsControlledBy(&current, t): // someone else's object: never force over it
+		return &xConflictError{...}
+	}
+	ac := applyconfig.X(obj.Name, obj.Namespace).
+		WithLabels(obj.Labels).
+		WithOwnerReferences(tenantOwnerReference(t)). // shared helper, tenant_quota.go
+		WithSpec(...)                                  // convert API types to apply configurations
+	return r.Apply(ctx, ac, client.FieldOwner(applyFieldOwner), client.ForceOwnership)
+}
+```
+
+Prune deletes only objects where `metav1.IsControlledBy(obj, t)` is true. Failures go through
+`markXFailed` → `markFailed` with a reason picked by `errors.AsType`; success is written once at the
+end of `Reconcile` (L-2.10).
+
+### Dependencies between components
+
+If component B only works when A exists, reconcile A first so a failure in A stops B (L-2.11).
+Example: LimitRange before ResourceQuota, because the quota rejects pods that the LimitRange would
+have given default requests. Any value one component derives from another must fit inside it (L-2.12).
 
 ## 8. Rules that hold for every component
 

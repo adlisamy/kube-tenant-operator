@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -34,6 +35,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	platformv1alpha1 "github.com/adlisamy/kube-tenant-operator/api/v1alpha1"
+	tenantbuilder "github.com/adlisamy/kube-tenant-operator/internal/tenant"
 )
 
 // validSpec returns the smallest spec the API accepts.
@@ -368,6 +370,233 @@ var _ = Describe("Tenant Controller", func() {
 			recorder := events.NewFakeRecorder(10)
 			reconcileTenantWith(ctx, newTestReconciler(recorder), tenantName)
 			Expect(recorder.Events).To(Receive(Equal("Normal NamespaceCreated Created Namespace \"events-dev\"")))
+		})
+	})
+
+	Context("ResourceQuota reconciliation", func() {
+		ctx := context.Background()
+
+		quantity := func(value string) *resource.Quantity {
+			q := resource.MustParse(value)
+			return &q
+		}
+		getQuota := func(namespace string) (*corev1.ResourceQuota, error) {
+			quota := &corev1.ResourceQuota{}
+			err := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: tenantbuilder.ResourceQuotaName}, quota)
+			return quota, err
+		}
+		updateTenant := func(name string, mutate func(*platformv1alpha1.Tenant)) {
+			tenant := &platformv1alpha1.Tenant{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name}, tenant)).To(Succeed())
+			mutate(tenant)
+			Expect(k8sClient.Update(ctx, tenant)).To(Succeed())
+			reconcileTenant(ctx, name)
+		}
+		createTenant := func(name string, quota *platformv1alpha1.QuotaConfig) *platformv1alpha1.Tenant {
+			tenant := &platformv1alpha1.Tenant{
+				ObjectMeta: metav1.ObjectMeta{Name: name},
+				Spec:       validSpec(platformv1alpha1.EnvironmentDev),
+			}
+			tenant.Spec.NamespaceDeletionPolicy = platformv1alpha1.NamespaceDeletionPolicyDelete
+			tenant.Spec.Quota = quota
+			Expect(k8sClient.Create(ctx, tenant)).To(Succeed())
+			DeferCleanup(func() { deleteTenantAndReconcile(ctx, name) })
+			reconcileTenant(ctx, name)
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name}, tenant)).To(Succeed())
+			return tenant
+		}
+
+		It("creates a quota owned by the Tenant, and a second run changes nothing", func() {
+			tenant := createTenant("quota-create", &platformv1alpha1.QuotaConfig{CPU: quantity("4"), Pods: new(int32(20))})
+
+			quota, err := getQuota("quota-create-dev")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(metav1.IsControlledBy(quota, tenant)).To(BeTrue())
+			// The quota limits requests.cpu (what pods ask for), not limits.cpu.
+			Expect(quota.Spec.Hard.Name(corev1.ResourceRequestsCPU, resource.DecimalSI).String()).To(Equal("4"))
+			Expect(quota.Spec.Hard.Name(corev1.ResourcePods, resource.DecimalSI).String()).To(Equal("20"))
+			Expect(quota.Labels).To(HaveKeyWithValue("platform.learn.dev/tenant", "quota-create"))
+
+			resourceVersion := quota.ResourceVersion
+			reconcileTenant(ctx, "quota-create")
+			quota, err = getQuota("quota-create-dev")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(quota.ResourceVersion).To(Equal(resourceVersion))
+		})
+
+		It("updates the quota, restores a hand edit, and deletes it when spec.quota is removed", func() {
+			createTenant("quota-update", &platformv1alpha1.QuotaConfig{CPU: quantity("4"), Memory: quantity("8Gi")})
+
+			By("changing the CPU limit and dropping the memory limit in the spec")
+			updateTenant("quota-update", func(t *platformv1alpha1.Tenant) {
+				t.Spec.Quota = &platformv1alpha1.QuotaConfig{CPU: quantity("2")}
+			})
+			quota, err := getQuota("quota-update-dev")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(quota.Spec.Hard.Name(corev1.ResourceRequestsCPU, resource.DecimalSI).String()).To(Equal("2"))
+			Expect(quota.Spec.Hard).NotTo(HaveKey(corev1.ResourceRequestsMemory))
+
+			By("editing the quota by hand")
+			before := quota.DeepCopy()
+			quota.Spec.Hard[corev1.ResourceRequestsCPU] = resource.MustParse("100")
+			Expect(k8sClient.Patch(ctx, quota, client.MergeFrom(before))).To(Succeed())
+			reconcileTenant(ctx, "quota-update")
+			quota, err = getQuota("quota-update-dev")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(quota.Spec.Hard.Name(corev1.ResourceRequestsCPU, resource.DecimalSI).String()).To(Equal("2"))
+
+			By("removing spec.quota")
+			updateTenant("quota-update", func(t *platformv1alpha1.Tenant) { t.Spec.Quota = nil })
+			_, err = getQuota("quota-update-dev")
+			Expect(errors.IsNotFound(err)).To(BeTrue())
+		})
+
+		It("refuses a quota with the same name created by someone else", func() {
+			createTenant("quota-conflict", nil)
+			foreign := &corev1.ResourceQuota{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "quota-conflict-dev", Name: tenantbuilder.ResourceQuotaName},
+				Spec:       corev1.ResourceQuotaSpec{Hard: corev1.ResourceList{corev1.ResourcePods: resource.MustParse("5")}},
+			}
+			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+
+			tenant := &platformv1alpha1.Tenant{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "quota-conflict"}, tenant)).To(Succeed())
+			tenant.Spec.Quota = &platformv1alpha1.QuotaConfig{CPU: quantity("4")}
+			Expect(k8sClient.Update(ctx, tenant)).To(Succeed())
+			_, err := newTestReconciler(nil).Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "quota-conflict"}})
+			Expect(err).To(HaveOccurred())
+
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "quota-conflict"}, tenant)).To(Succeed())
+			condition := meta.FindStatusCondition(tenant.Status.Conditions, platformv1alpha1.ConditionNamespacesReady)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+			Expect(condition.Reason).To(Equal("ResourceQuotaConflict"))
+
+			quota, err := getQuota("quota-conflict-dev")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(quota.Spec.Hard).To(HaveLen(1))
+			Expect(quota.Spec.Hard.Name(corev1.ResourcePods, resource.DecimalSI).String()).To(Equal("5"))
+		})
+	})
+
+	Context("LimitRange reconciliation", func() {
+		ctx := context.Background()
+
+		quantity := func(value string) *resource.Quantity {
+			q := resource.MustParse(value)
+			return &q
+		}
+		getLimitRange := func(namespace string) (*corev1.LimitRange, error) {
+			limitRange := &corev1.LimitRange{}
+			err := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: tenantbuilder.LimitRangeName}, limitRange)
+			return limitRange, err
+		}
+		defaultCPU := func(limitRange *corev1.LimitRange) string {
+			Expect(limitRange.Spec.Limits).To(HaveLen(1))
+			return limitRange.Spec.Limits[0].DefaultRequest.Name(corev1.ResourceCPU, resource.DecimalSI).String()
+		}
+		updateTenant := func(name string, mutate func(*platformv1alpha1.Tenant)) {
+			tenant := &platformv1alpha1.Tenant{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name}, tenant)).To(Succeed())
+			mutate(tenant)
+			Expect(k8sClient.Update(ctx, tenant)).To(Succeed())
+			reconcileTenant(ctx, name)
+		}
+		createTenant := func(name string, quota *platformv1alpha1.QuotaConfig) *platformv1alpha1.Tenant {
+			tenant := &platformv1alpha1.Tenant{
+				ObjectMeta: metav1.ObjectMeta{Name: name},
+				Spec:       validSpec(platformv1alpha1.EnvironmentDev),
+			}
+			tenant.Spec.NamespaceDeletionPolicy = platformv1alpha1.NamespaceDeletionPolicyDelete
+			tenant.Spec.Quota = quota
+			Expect(k8sClient.Create(ctx, tenant)).To(Succeed())
+			DeferCleanup(func() { deleteTenantAndReconcile(ctx, name) })
+			reconcileTenant(ctx, name)
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name}, tenant)).To(Succeed())
+			return tenant
+		}
+
+		It("creates a LimitRange owned by the Tenant, and a second run changes nothing", func() {
+			tenant := createTenant("limits-create", &platformv1alpha1.QuotaConfig{CPU: quantity("4"), Memory: quantity("8Gi")})
+
+			limitRange, err := getLimitRange("limits-create-dev")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(metav1.IsControlledBy(limitRange, tenant)).To(BeTrue())
+			Expect(limitRange.Spec.Limits[0].Type).To(Equal(corev1.LimitTypeContainer))
+			Expect(defaultCPU(limitRange)).To(Equal("100m"))
+			Expect(limitRange.Spec.Limits[0].DefaultRequest.Name(corev1.ResourceMemory, resource.BinarySI).String()).To(Equal("128Mi"))
+
+			resourceVersion := limitRange.ResourceVersion
+			reconcileTenant(ctx, "limits-create")
+			limitRange, err = getLimitRange("limits-create-dev")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(limitRange.ResourceVersion).To(Equal(resourceVersion))
+		})
+
+		It("creates no LimitRange for a pods-only quota", func() {
+			createTenant("limits-pods", &platformv1alpha1.QuotaConfig{Pods: new(int32(10))})
+			_, err := getLimitRange("limits-pods-dev")
+			Expect(errors.IsNotFound(err)).To(BeTrue())
+		})
+
+		It("clamps the default to a small quota, restores a hand edit, and deletes it when spec.quota is removed", func() {
+			createTenant("limits-update", &platformv1alpha1.QuotaConfig{CPU: quantity("4")})
+
+			By("lowering the CPU quota below the 100m default")
+			updateTenant("limits-update", func(t *platformv1alpha1.Tenant) {
+				t.Spec.Quota = &platformv1alpha1.QuotaConfig{CPU: quantity("50m")}
+			})
+			limitRange, err := getLimitRange("limits-update-dev")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(defaultCPU(limitRange)).To(Equal("50m"))
+
+			By("editing the LimitRange by hand")
+			before := limitRange.DeepCopy()
+			limitRange.Spec.Limits[0].DefaultRequest[corev1.ResourceCPU] = resource.MustParse("1")
+			Expect(k8sClient.Patch(ctx, limitRange, client.MergeFrom(before))).To(Succeed())
+			reconcileTenant(ctx, "limits-update")
+			limitRange, err = getLimitRange("limits-update-dev")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(defaultCPU(limitRange)).To(Equal("50m"))
+
+			By("removing spec.quota")
+			updateTenant("limits-update", func(t *platformv1alpha1.Tenant) { t.Spec.Quota = nil })
+			_, err = getLimitRange("limits-update-dev")
+			Expect(errors.IsNotFound(err)).To(BeTrue())
+		})
+
+		It("refuses a LimitRange with the same name created by someone else", func() {
+			createTenant("limits-conflict", nil)
+			foreign := &corev1.LimitRange{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "limits-conflict-dev", Name: tenantbuilder.LimitRangeName},
+				Spec: corev1.LimitRangeSpec{Limits: []corev1.LimitRangeItem{{
+					Type:           corev1.LimitTypeContainer,
+					DefaultRequest: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+				}}},
+			}
+			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+
+			tenant := &platformv1alpha1.Tenant{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "limits-conflict"}, tenant)).To(Succeed())
+			tenant.Spec.Quota = &platformv1alpha1.QuotaConfig{CPU: quantity("4")}
+			Expect(k8sClient.Update(ctx, tenant)).To(Succeed())
+			_, err := newTestReconciler(nil).Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "limits-conflict"}})
+			Expect(err).To(HaveOccurred())
+
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "limits-conflict"}, tenant)).To(Succeed())
+			condition := meta.FindStatusCondition(tenant.Status.Conditions, platformv1alpha1.ConditionNamespacesReady)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+			Expect(condition.Reason).To(Equal("LimitRangeConflict"))
+
+			limitRange, err := getLimitRange("limits-conflict-dev")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(defaultCPU(limitRange)).To(Equal("1"))
+
+			By("not creating the quota while the LimitRange step fails")
+			quota := &corev1.ResourceQuota{}
+			err = k8sClient.Get(ctx, types.NamespacedName{Namespace: "limits-conflict-dev", Name: tenantbuilder.ResourceQuotaName}, quota)
+			Expect(errors.IsNotFound(err)).To(BeTrue())
 		})
 	})
 

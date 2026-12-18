@@ -87,9 +87,6 @@ func (r *TenantReconciler) reconcileNamespaces(ctx context.Context, tenant *plat
 		}
 	}
 
-	if err := r.updateNamespaceStatus(ctx, tenant, desiredNamespaces); err != nil {
-		return err
-	}
 	logf.FromContext(ctx).Info("Reconciled Tenant namespaces", "tenant", tenant.Name, "count", len(desiredNamespaces))
 	return nil
 }
@@ -194,7 +191,9 @@ func canAdopt(namespace *corev1.Namespace, tenant *platformv1alpha1.Tenant) bool
 		namespace.Labels[tenantbuilder.TenantLabel] == ""
 }
 
-func (r *TenantReconciler) updateNamespaceStatus(ctx context.Context, tenant *platformv1alpha1.Tenant, namespaces []*corev1.Namespace) error {
+// updateNamespaceStatus records success once every step of Reconcile has run.
+func (r *TenantReconciler) updateNamespaceStatus(ctx context.Context, tenant *platformv1alpha1.Tenant) error {
+	namespaces := tenantbuilder.DesiredNamespaces(tenant)
 	before := tenant.DeepCopy()
 	tenant.Status.Namespaces = make([]string, 0, len(namespaces))
 	for _, namespace := range namespaces {
@@ -202,7 +201,7 @@ func (r *TenantReconciler) updateNamespaceStatus(ctx context.Context, tenant *pl
 	}
 	slices.Sort(tenant.Status.Namespaces)
 	tenant.Status.ObservedGeneration = tenant.Generation
-	r.setConditions(tenant, metav1.ConditionTrue, reasonReconciled, "All desired namespaces are present and obsolete namespaces were handled")
+	r.setConditions(tenant, metav1.ConditionTrue, reasonReconciled, "Namespaces and their quotas are reconciled")
 	return r.patchStatus(ctx, before, tenant)
 }
 
@@ -213,6 +212,12 @@ func (r *TenantReconciler) markNamespacesFailed(ctx context.Context, tenant *pla
 	if isConflict {
 		reason = reasonNamespaceConflict
 	}
+	return r.markFailed(ctx, tenant, reason, reconcileErr)
+}
+
+// markFailed sets the conditions False with a reason, emits a Warning event and writes status.
+// Shared by every component step (namespaces, resource quotas, ...).
+func (r *TenantReconciler) markFailed(ctx context.Context, tenant *platformv1alpha1.Tenant, reason string, reconcileErr error) error {
 	r.event(tenant, corev1.EventTypeWarning, reason, "Reconcile", reconcileErr.Error())
 
 	before := tenant.DeepCopy()

@@ -24,3 +24,8 @@ One line per lesson. Details live in `lessons/NN-<phase>.md`.
 | L-2.5 | 2 | Every error path updates a condition users can see. | [2](lessons/02-reconcile-mvp.md) |
 | L-2.6 | 2 | With SSA, send the full desired state and let the server compute removals. | [2](lessons/02-reconcile-mvp.md) |
 | L-2.7 | 2 | Use an optimistic lock when patching lists other controllers also write. | [2](lessons/02-reconcile-mvp.md) |
+| L-2.8 | 2 | Disposable children get a controller owner reference plus `Owns()`; GC and drift watching come for free. | [2](lessons/02-reconcile-mvp.md) |
+| L-2.9 | 2 | Check who controls an existing object before applying with `ForceOwnership`. | [2](lessons/02-reconcile-mvp.md) |
+| L-2.10 | 2 | Write the success status once, at the end of `Reconcile`, after every step succeeded. | [2](lessons/02-reconcile-mvp.md) |
+| L-2.11 | 2 | When one child depends on another, reconcile the dependency first. | [2](lessons/02-reconcile-mvp.md) |
+| L-2.12 | 2 | A value derived from the spec must fit the limit it lives under; test the edge. | [2](lessons/02-reconcile-mvp.md) |

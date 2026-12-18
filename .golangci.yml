@@ -52,6 +52,10 @@ linters:
           - dupl
           - lll
         path: internal/*
+      # Tests repeat literal names on purpose: each case reads on its own. Production code keeps goconst.
+      - linters:
+          - goconst
+        path: _test\.go
     paths:
       - third_party$
       - builtin$

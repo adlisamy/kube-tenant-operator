@@ -54,14 +54,58 @@ Create one namespace per environment, prune removed ones by policy, and report t
 - Fix: `client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})`.
 - Rule I'll keep: Use an optimistic lock when patching lists other controllers also write.
 
+### L-2.8 Owner references are right for disposable children
+- Context: ResourceQuota `tenant-quota` and LimitRange `tenant-defaults` in every environment namespace.
+- Decision: unlike namespaces (L-2.1), losing them loses no user data, so they get a controller owner
+  reference to the Tenant. GC deletes them with the Tenant, and `Owns()` re-runs reconcile on hand edits.
+- Allowed across namespaces only because the Tenant is cluster-scoped.
+- Rule I'll keep: Disposable children get a controller owner reference plus `Owns()`; one shared
+  `tenantOwnerReference` helper for all of them.
+- Evidence: `creates a quota owned by the Tenant...`, `updates the quota, restores a hand edit...`.
+
+### L-2.9 ForceOwnership takes over anything with the same name
+- Context: an admin had already created `tenant-quota` in the namespace.
+- Root cause: `client.ForceOwnership` would silently overwrite their limits with ours.
+- Fix: `Get` first; if the object exists and `metav1.IsControlledBy` is false, return a typed
+  conflict error (`ResourceQuotaConflict`, `LimitRangeConflict`) and leave the object untouched.
+- Rule I'll keep: Check who controls an existing object before applying with `ForceOwnership`.
+- Evidence: `refuses a quota with the same name created by someone else`, same for LimitRange.
+
+### L-2.10 Two steps writing one condition make it flap
+- Context: the namespace step set `NamespacesReady=True`, then the quota step failed and set it False.
+- Root cause: every retry flipped True/False, and each status write triggered another reconcile.
+- Fix: steps only return errors; `Reconcile` writes success once at the end, failures go through `markFailed`.
+- Rule I'll keep: Write the success status once, at the end of `Reconcile`, after every step succeeded.
+
+### L-2.11 Order children by dependency
+- Context: a quota on `requests.cpu` makes the API server reject pods that declare no CPU request;
+  the LimitRange is what fills that request in.
+- Fix: `reconcileLimitRange` runs before `reconcileResourceQuota`. If it fails, the quota is not created.
+- Rule I'll keep: When one child depends on another, reconcile the dependency first.
+- Evidence: the conflict test checks that no `tenant-quota` exists while the LimitRange step fails.
+
+### L-2.12 Derived defaults must fit their limit
+- Context: with `quota.cpu: 50m`, the fixed 100m default request made every default pod exceed the quota.
+- Fix: `defaultRequest(def, quota)` clamps the default to the quota. Trade-off: one such pod can use it all.
+- Rule I'll keep: A value derived from the spec must fit the limit it lives under; test the edge.
+- Evidence: `TestDesiredLimitRangesDefaultFitsInQuota`, envtest `clamps the default to a small quota...`.
+
 ## Go-specific learnings
 - A small error type (`namespaceConflictError`) plus `errors.As` lets the caller pick a status reason.
 - `client.Patch` updates the object in place, so the same reconcile can continue after adding a finalizer.
+- All files in a package share one scope: a helper copied into a second file is a "redeclared" error.
+- Apply configurations mirror API types with pointer fields; `[]corev1.LimitRangeItem` must be
+  converted item by item (`corev1apply.LimitRangeItem().WithType(...)`), then passed as `limits...`.
+- Map values are not addressable, so `hard[key].String()` (pointer method) does not compile; use
+  `hard.Name(key, resource.DecimalSI).String()` or copy the value into a variable first.
 
 ## What I'd do differently
 
 ## Interview story (STAR, 3 lines)
 
 ## Open questions → carried to the next phase
+- Known limitation: another LimitRange in the namespace (different name) with its own defaults makes
+  the default a pod gets undefined. Document for users; detect and warn later if it bites.
+- Clamp vs validate: should a quota smaller than the default request be rejected by CEL instead?
 - Should adoption of a retained namespace require an explicit annotation instead of the Tenant name?
 - Phase 3: deleting a namespace by hand is covered by the watch; add an e2e test on kind, since envtest has no namespace controller.

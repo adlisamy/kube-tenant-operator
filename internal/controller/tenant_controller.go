@@ -44,6 +44,7 @@ type TenantReconciler struct {
 // +kubebuilder:rbac:groups=platform.learn.dev,resources=tenants/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups="",resources=resourcequotas;limitranges,verbs=get;list;watch;create;patch;delete
 
 // Reconcile applies Tenant state and releases managed namespaces before deletion.
 func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -93,6 +94,28 @@ func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		// Returning the error keeps exponential backoff (capped at about 16 minutes) for conflicts too.
 		return ctrl.Result{}, err
 	}
+	// LimitRange before ResourceQuota: the defaults must exist before the quota starts rejecting
+	// pods that declare no requests (see reconcileLimitRange).
+	if err := r.reconcileLimitRange(ctx, &tenant); err != nil {
+		if statusErr := r.markLimitRangeFailed(ctx, &tenant, err); statusErr != nil {
+			logf.FromContext(ctx).Error(statusErr, "Failed to report reconcile error in status")
+		}
+		return ctrl.Result{}, err
+	}
+	if err := r.reconcileResourceQuota(ctx, &tenant); err != nil {
+		if statusErr := r.markResourceQuotasFailed(ctx, &tenant, err); statusErr != nil {
+			logf.FromContext(ctx).Error(statusErr, "Failed to report reconcile error in status")
+		}
+		// Returning the error keeps exponential backoff (capped at about 16 minutes) for conflicts too.
+		return ctrl.Result{}, err
+	}
+
+	// Status is written once, after every step succeeded. If each step wrote its own success,
+	// a later failing step would flip the condition True, then False, on every retry, and each
+	// status write would trigger yet another reconcile.
+	if err := r.updateNamespaceStatus(ctx, &tenant); err != nil {
+		return ctrl.Result{}, err
+	}
 	return ctrl.Result{}, nil
 }
 
@@ -103,6 +126,8 @@ func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// No Owns(): namespaces carry no owner reference, so garbage collection can never delete them
 		// behind the Retain policy (ADR 0002). Events are mapped back to the Tenant by label instead.
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(namespaceToTenant)).
+		Owns(&corev1.ResourceQuota{}).
+		Owns(&corev1.LimitRange{}).
 		Named("tenant").
 		Complete(r)
 }
