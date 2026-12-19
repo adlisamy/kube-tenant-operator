@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -279,6 +280,117 @@ var _ = Describe("Manager", Ordered, func() {
 		//    fmt.Sprintf(`controller_runtime_reconcile_total{controller="%s",result="success"} 1`,
 		//    strings.ToLower(<Kind>),
 		// ))
+	})
+
+	// The Tenant specs run after the Manager specs (the Describe is Ordered), so the controller is
+	// deployed and controllerPodName is set. Argo CD and Vault stay disabled: this is the baseline
+	// that must keep working on a cluster without either of them.
+	Context("Tenant lifecycle with Argo CD and Vault disabled", func() {
+		const (
+			retainTenant = "e2e-retain"
+			deleteTenant = "e2e-delete"
+		)
+
+		AfterAll(func() {
+			By("deleting the test Tenants while the controller can still remove their finalizers")
+			_, _ = kubectl("delete", "tenant", retainTenant, deleteTenant, "--ignore-not-found", "--timeout=2m")
+			_, _ = kubectl("delete", "namespace", "--ignore-not-found", "--wait=false",
+				retainTenant+"-dev", retainTenant+"-staging", retainTenant+"-prod", deleteTenant+"-dev")
+		})
+
+		It("reconciles a Tenant to Ready with every child object", func() {
+			Expect(kubectlApply(tenantManifest(retainTenant, "Retain", 10, "dev", "staging"))).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				g.Expect(tenantCondition(g, retainTenant, "Ready")).To(Equal("True"))
+				for _, env := range []string{"dev", "staging"} {
+					namespace := retainTenant + "-" + env
+					expectChildren(g, retainTenant, namespace)
+					g.Expect(jsonpath(g, namespace, "resourcequota/"+quotaName, "{.spec.hard.pods}")).To(Equal("10"))
+					g.Expect(jsonpath(g, namespace, "networkpolicy/"+networkPolicyName, "{.spec.policyTypes}")).
+						To(And(ContainSubstring("Ingress"), ContainSubstring("Egress")))
+				}
+			}).Should(Succeed())
+		})
+
+		It("restores children that were deleted or edited by hand", func() {
+			dev, staging := retainTenant+"-dev", retainTenant+"-staging"
+			_, err := kubectl("delete", "networkpolicy", networkPolicyName, "-n", dev)
+			Expect(err).NotTo(HaveOccurred())
+			_, err = kubectl("patch", "resourcequota", quotaName, "-n", staging,
+				"--type=merge", "-p", `{"spec":{"hard":{"pods":"99"}}}`)
+			Expect(err).NotTo(HaveOccurred())
+
+			Eventually(func(g Gomega) {
+				g.Expect(notFound(g, dev, "networkpolicy/"+networkPolicyName)).To(BeFalse())
+				g.Expect(jsonpath(g, staging, "resourcequota/"+quotaName, "{.spec.hard.pods}")).To(Equal("10"))
+			}).Should(Succeed())
+		})
+
+		It("applies spec changes: new quota, added and removed environments", func() {
+			// staging is removed and prod is added in the same change.
+			Expect(kubectlApply(tenantManifest(retainTenant, "Retain", 15, "dev", "prod"))).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				g.Expect(tenantCondition(g, retainTenant, "Ready")).To(Equal("True"))
+				expectChildren(g, retainTenant, retainTenant+"-prod")
+				g.Expect(jsonpath(g, retainTenant+"-dev", "resourcequota/"+quotaName, "{.spec.hard.pods}")).To(Equal("15"))
+
+				// Retain policy: the removed environment's namespace stays, without the tenant label.
+				staging := "namespace/" + retainTenant + "-staging"
+				g.Expect(jsonpath(g, "", staging, "{.metadata.labels.platform\\.learn\\.dev/tenant}")).To(BeEmpty())
+				g.Expect(jsonpath(g, "", staging, "{.metadata.annotations.platform\\.learn\\.dev/retained-from}")).
+					To(Equal(retainTenant))
+			}).Should(Succeed())
+		})
+
+		It("keeps the namespaces when a Retain Tenant is deleted", func() {
+			_, err := kubectl("delete", "tenant", retainTenant, "--timeout=2m")
+			Expect(err).NotTo(HaveOccurred())
+
+			Eventually(func(g Gomega) {
+				for _, env := range []string{"dev", "prod"} {
+					namespace := retainTenant + "-" + env
+					g.Expect(jsonpath(g, "", "namespace/"+namespace,
+						"{.metadata.annotations.platform\\.learn\\.dev/retained-from}")).To(Equal(retainTenant))
+					// The children have the Tenant as controller owner, so the garbage collector removes
+					// them. envtest has no garbage collector: only a real cluster can show this.
+					g.Expect(notFound(g, namespace, "resourcequota/"+quotaName)).To(BeTrue())
+					g.Expect(notFound(g, namespace, "networkpolicy/"+networkPolicyName)).To(BeTrue())
+				}
+			}).Should(Succeed())
+		})
+
+		It("deletes the namespaces when a Delete Tenant is deleted", func() {
+			namespace := deleteTenant + "-dev"
+			Expect(kubectlApply(tenantManifest(deleteTenant, "Delete", 5, "dev"))).To(Succeed())
+			Eventually(func(g Gomega) {
+				g.Expect(tenantCondition(g, deleteTenant, "Ready")).To(Equal("True"))
+				expectChildren(g, deleteTenant, namespace)
+			}).Should(Succeed())
+
+			// The finalizer waits for the namespace to be gone, so the Tenant itself can take a while.
+			_, err := kubectl("delete", "tenant", deleteTenant, "--timeout=3m")
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(func(g Gomega) {
+				g.Expect(notFound(g, "", "namespace/"+namespace)).To(BeTrue())
+			}, 3*time.Minute).Should(Succeed())
+		})
+
+		It("kept the controller stable during the whole cycle", func() {
+			restarts, err := kubectl("get", "pod", controllerPodName, "-n", namespace,
+				"-o", "jsonpath={.status.containerStatuses[0].restartCount}")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(restarts).To(Equal("0"), "the controller restarted (crash or failed probe)")
+
+			logs, err := kubectl("logs", controllerPodName, "-n", namespace)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(logs).NotTo(ContainSubstring("panic"))
+			// Transient reconcile errors are normal (for example a namespace still terminating), so
+			// they are reported, not failed on. A high count here is worth a look.
+			_, _ = fmt.Fprintf(GinkgoWriter, "Reconciler errors during the cycle: %d\n",
+				strings.Count(logs, "Reconciler error"))
+		})
 	})
 })
 
