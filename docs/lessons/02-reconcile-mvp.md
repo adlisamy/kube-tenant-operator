@@ -90,6 +90,17 @@ Create one namespace per environment, prune removed ones by policy, and report t
 - Rule I'll keep: A value derived from the spec must fit the limit it lives under; test the edge.
 - Evidence: `TestDesiredLimitRangesDefaultFitsInQuota`, envtest `clamps the default to a small quota...`.
 
+### L-2.13 Cached reads can be stale
+- Context: deleting a Retain Tenant logged `Reconciler error ... tenants "sample-standard" not found` on kind.
+  Releasing the namespaces fired namespace events that queued the Tenant again; the first pass removed
+  the finalizer and the API server deleted the Tenant; the queued pass read the old Tenant from the
+  informer cache and its finalizer patch got NotFound.
+- Fix: `client.IgnoreNotFound(err)` on the finalizer-removal patch. Not a direct API read: that costs a
+  call per reconcile to hide a case that is already correct.
+- Rule I'll keep: Reads come from a cache that can be stale; NotFound on the last finalizer removal means done.
+- Evidence: e2e `keeps the namespaces when a Retain Tenant is deleted`; envtest cannot show it (one
+  process, no real informer lag between passes).
+
 ## Go-specific learnings
 - A small error type (`namespaceConflictError`) plus `errors.As` lets the caller pick a status reason.
 - `client.Patch` updates the object in place, so the same reconcile can continue after adding a finalizer.

@@ -24,6 +24,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -597,6 +598,120 @@ var _ = Describe("Tenant Controller", func() {
 			quota := &corev1.ResourceQuota{}
 			err = k8sClient.Get(ctx, types.NamespacedName{Namespace: "limits-conflict-dev", Name: tenantbuilder.ResourceQuotaName}, quota)
 			Expect(errors.IsNotFound(err)).To(BeTrue())
+		})
+	})
+
+	Context("NetworkPolicy reconciliation", func() {
+		ctx := context.Background()
+
+		getPolicy := func(namespace string) (*networkingv1.NetworkPolicy, error) {
+			policy := &networkingv1.NetworkPolicy{}
+			err := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: tenantbuilder.NetworkPolicyName}, policy)
+			return policy, err
+		}
+		updateTenant := func(name string, mutate func(*platformv1alpha1.Tenant)) {
+			tenant := &platformv1alpha1.Tenant{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name}, tenant)).To(Succeed())
+			mutate(tenant)
+			Expect(k8sClient.Update(ctx, tenant)).To(Succeed())
+			reconcileTenant(ctx, name)
+		}
+		createTenant := func(name string, mode platformv1alpha1.NetworkIsolation) *platformv1alpha1.Tenant {
+			tenant := &platformv1alpha1.Tenant{
+				ObjectMeta: metav1.ObjectMeta{Name: name},
+				Spec:       validSpec(platformv1alpha1.EnvironmentDev),
+			}
+			tenant.Spec.NamespaceDeletionPolicy = platformv1alpha1.NamespaceDeletionPolicyDelete
+			tenant.Spec.NetworkIsolation = mode
+			Expect(k8sClient.Create(ctx, tenant)).To(Succeed())
+			DeferCleanup(func() { deleteTenantAndReconcile(ctx, name) })
+			reconcileTenant(ctx, name)
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name}, tenant)).To(Succeed())
+			return tenant
+		}
+
+		It("defaults to Strict and creates an owned policy, and a second run changes nothing", func() {
+			tenant := createTenant("netpol-create", "") // empty: the API server applies the Strict default
+			Expect(tenant.Spec.NetworkIsolation).To(Equal(platformv1alpha1.NetworkIsolationStrict))
+
+			policy, err := getPolicy("netpol-create-dev")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(metav1.IsControlledBy(policy, tenant)).To(BeTrue())
+			Expect(policy.Spec.PolicyTypes).To(ConsistOf(networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress))
+			Expect(policy.Spec.Ingress).To(HaveLen(1))
+			Expect(policy.Spec.Egress).To(HaveLen(2))
+
+			resourceVersion := policy.ResourceVersion
+			reconcileTenant(ctx, "netpol-create")
+			policy, err = getPolicy("netpol-create-dev")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(policy.ResourceVersion).To(Equal(resourceVersion))
+		})
+
+		It("creates no policy for None", func() {
+			createTenant("netpol-none", platformv1alpha1.NetworkIsolationNone)
+			_, err := getPolicy("netpol-none-dev")
+			Expect(errors.IsNotFound(err)).To(BeTrue())
+		})
+
+		It("follows the environments, restores a hand edit, and deletes the policy when switched to None", func() {
+			createTenant("netpol-update", platformv1alpha1.NetworkIsolationStrict)
+
+			By("adding an environment")
+			updateTenant("netpol-update", func(t *platformv1alpha1.Tenant) {
+				t.Spec.Environments = append(t.Spec.Environments, platformv1alpha1.EnvironmentStaging)
+			})
+			policy, err := getPolicy("netpol-update-dev")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(policy.Spec.Ingress[0].From[0].NamespaceSelector.MatchExpressions[0].Values).
+				To(ConsistOf("netpol-update-dev", "netpol-update-staging"))
+			_, err = getPolicy("netpol-update-staging")
+			Expect(err).NotTo(HaveOccurred())
+
+			By("removing the egress rules by hand")
+			before := policy.DeepCopy()
+			policy.Spec.Egress = nil
+			Expect(k8sClient.Patch(ctx, policy, client.MergeFrom(before))).To(Succeed())
+			reconcileTenant(ctx, "netpol-update")
+			policy, err = getPolicy("netpol-update-dev")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(policy.Spec.Egress).To(HaveLen(2))
+
+			By("switching to None")
+			updateTenant("netpol-update", func(t *platformv1alpha1.Tenant) {
+				t.Spec.NetworkIsolation = platformv1alpha1.NetworkIsolationNone
+			})
+			_, err = getPolicy("netpol-update-dev")
+			Expect(errors.IsNotFound(err)).To(BeTrue())
+			_, err = getPolicy("netpol-update-staging")
+			Expect(errors.IsNotFound(err)).To(BeTrue())
+		})
+
+		It("refuses a policy with the same name created by someone else", func() {
+			createTenant("netpol-conflict", platformv1alpha1.NetworkIsolationNone)
+			foreign := &networkingv1.NetworkPolicy{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "netpol-conflict-dev", Name: tenantbuilder.NetworkPolicyName},
+				Spec:       networkingv1.NetworkPolicySpec{PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}},
+			}
+			Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
+
+			tenant := &platformv1alpha1.Tenant{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "netpol-conflict"}, tenant)).To(Succeed())
+			tenant.Spec.NetworkIsolation = platformv1alpha1.NetworkIsolationStrict
+			Expect(k8sClient.Update(ctx, tenant)).To(Succeed())
+			_, err := newTestReconciler(nil).Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: "netpol-conflict"}})
+			Expect(err).To(HaveOccurred())
+
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "netpol-conflict"}, tenant)).To(Succeed())
+			condition := meta.FindStatusCondition(tenant.Status.Conditions, platformv1alpha1.ConditionNamespacesReady)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+			Expect(condition.Reason).To(Equal("NetworkPolicyConflict"))
+
+			policy, err := getPolicy("netpol-conflict-dev")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(policy.Spec.PolicyTypes).To(Equal([]networkingv1.PolicyType{networkingv1.PolicyTypeIngress}))
+			Expect(policy.Spec.Egress).To(BeEmpty())
 		})
 	})
 

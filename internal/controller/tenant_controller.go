@@ -21,6 +21,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -45,6 +46,7 @@ type TenantReconciler struct {
 // +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=resourcequotas;limitranges,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;patch;delete
 
 // Reconcile applies Tenant state and releases managed namespaces before deletion.
 func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -71,7 +73,9 @@ func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		// A merge patch replaces the whole finalizers list; the optimistic lock turns a concurrent
 		// change by another controller into a conflict and a retry instead of silently dropping it.
 		if err := r.Patch(ctx, &tenant, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
-			return ctrl.Result{}, err
+			// A queued reconcile can read a stale cached Tenant after an earlier pass already removed
+			// the finalizer and the API server deleted it. NotFound means the work is done.
+			return ctrl.Result{}, client.IgnoreNotFound(err)
 		}
 		r.event(&tenant, corev1.EventTypeNormal, "NamespacesReleased", "Delete", "Handled managed namespaces during Tenant deletion")
 		return ctrl.Result{}, nil
@@ -94,6 +98,7 @@ func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		// Returning the error keeps exponential backoff (capped at about 16 minutes) for conflicts too.
 		return ctrl.Result{}, err
 	}
+
 	// LimitRange before ResourceQuota: the defaults must exist before the quota starts rejecting
 	// pods that declare no requests (see reconcileLimitRange).
 	if err := r.reconcileLimitRange(ctx, &tenant); err != nil {
@@ -102,8 +107,17 @@ func (r *TenantReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 		}
 		return ctrl.Result{}, err
 	}
+
 	if err := r.reconcileResourceQuota(ctx, &tenant); err != nil {
 		if statusErr := r.markResourceQuotasFailed(ctx, &tenant, err); statusErr != nil {
+			logf.FromContext(ctx).Error(statusErr, "Failed to report reconcile error in status")
+		}
+		// Returning the error keeps exponential backoff (capped at about 16 minutes) for conflicts too.
+		return ctrl.Result{}, err
+	}
+
+	if err := r.reconcileNetworkPolicy(ctx, &tenant); err != nil {
+		if statusErr := r.markNetworkPolicyFailed(ctx, &tenant, err); statusErr != nil {
 			logf.FromContext(ctx).Error(statusErr, "Failed to report reconcile error in status")
 		}
 		// Returning the error keeps exponential backoff (capped at about 16 minutes) for conflicts too.
@@ -128,6 +142,7 @@ func (r *TenantReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.Namespace{}, handler.EnqueueRequestsFromMapFunc(namespaceToTenant)).
 		Owns(&corev1.ResourceQuota{}).
 		Owns(&corev1.LimitRange{}).
+		Owns(&networkingv1.NetworkPolicy{}).
 		Named("tenant").
 		Complete(r)
 }

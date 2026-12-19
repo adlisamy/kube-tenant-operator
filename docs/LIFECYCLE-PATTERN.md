@@ -2,7 +2,8 @@
 
 How the Tenant controller manages one kind of child resource from creation to deletion, using
 namespaces (phase 2) as the worked example. Every later component (RoleBinding, ResourceQuota,
-NetworkPolicy, AppProject, Vault) follows the same cycle. Section 7 is the checklist to reuse.
+NetworkPolicy, AppProject, Vault) follows the same cycle. Section 7 is the checklist to reuse;
+section 9 covers the two variants that differ: a CRD you don't own (Argo CD) and external state (Vault).
 
 Code references point to `internal/controller/tenant_controller.go`,
 `internal/controller/tenant_namespace.go` and `internal/tenant/namespace.go`.
@@ -192,7 +193,7 @@ flowchart TD
 | LimitRange `tenant-defaults` | 2 | owner reference | `Owns` | quota sets no CPU/memory | `NamespacesReady` |
 | ResourceQuota `tenant-quota` | 2 | owner reference | `Owns` | `spec.quota` removed | `NamespacesReady` |
 | NetworkPolicy | 3 | owner reference | `Owns` | `networkIsolation: None` | `NetworkReady` (new) |
-| AppProject | 4 | owner reference | `Owns` (unstructured or typed) | `argoCD.enabled: false` | `ArgoProjectReady` |
+| AppProject (in `argocd` ns) | 4 | owner reference | `Owns` (unstructured), only if the CRD exists | `argoCD.enabled: false` | `ArgoProjectReady` |
 | Vault policy + role | 5 | finalizer + status | none (poll with RequeueAfter) | `vault.enabled: false` | `VaultReady` |
 
 ## 7. The pattern: checklist for a new component
@@ -297,3 +298,92 @@ have given default requests. Any value one component derives from another must f
 | Skip no-op status writes | each write triggers a reconcile | `patchStatus` |
 | Errors visible in status | users read `kubectl describe`, not logs | `markNamespacesFailed` |
 | Every API call has an RBAC marker | `make run` uses your admin kubeconfig | `role.yaml` |
+
+## 9. Variants: a CRD you don't own, and external state
+
+The cycle stays the same (build, check ownership, apply, prune, status). What changes is how you
+talk to the target, how you prove ownership and what tells you about drift.
+
+| | Owned child (quota) | CRD you don't own (AppProject) | External state (Vault) |
+|---|---|---|---|
+| Talk to it with | typed client + SSA | `unstructured.Unstructured` + SSA | `github.com/hashicorp/vault/api` behind an interface |
+| Ownership proof | controller owner reference | controller owner reference | name prefix `tenant-<name>` + names in status |
+| Cleanup on Tenant delete | garbage collection | garbage collection (Argo's own finalizer may delay it) | your finalizer `vault-cleanup` |
+| Drift detection | `Owns()` | `Owns()`, only when the CRD is installed | `RequeueAfter` (no watch exists) |
+| Missing dependency | never (core API) | CRD absent: condition, not a crash | Vault down: condition + backoff |
+| Test with | envtest | envtest + CRD fixture, both "present" and "absent" | fake client in unit tests, Vault dev server in e2e |
+
+### 9.1 Argo CD AppProject (phase 4)
+
+```mermaid
+flowchart TD
+    S["Reconcile"] --> C{"AppProject CRD<br/>installed? (RESTMapper)"}
+    C -->|no| N["ArgoProjectReady=False<br/>reason CRDNotInstalled<br/>no watch registered"]
+    C -->|yes| E{"spec.argoCD.enabled?"}
+    E -->|no| P["Prune: delete AppProject<br/>if controlled by Tenant"]
+    E -->|yes| G{"AppProject exists and<br/>not controlled by Tenant?"}
+    G -->|yes| X["ArgoProjectReady=False<br/>reason AppProjectConflict"]
+    G -->|no| A["SSA apply (unstructured)<br/>owner ref + field owner"]
+    A --> R["ArgoProjectReady=True"]
+```
+
+- **The operator creates the project; Argo CD enforces it.** An AppProject is not synced itself. Argo
+  checks it whenever an Application in the project syncs. Applications are created by the tenant
+  team or an ApplicationSet, never by this operator.
+- **Where:** AppProjects must live in the Argo CD namespace, usually `argocd`
+  ([Argo CD declarative setup](https://argo-cd.readthedocs.io/en/stable/operator-manual/declarative-setup/)).
+  Make it an operator flag, not a tenant field. Name the project after the tenant. The owner
+  reference is allowed because the Tenant is cluster-scoped.
+- **No Argo SDK:** the Argo CD Go module brings a very large dependency tree. Start with
+  `unstructured.Unstructured` (GVK `argoproj.io/v1alpha1, Kind=AppProject`); write an ADR before
+  switching to typed imports.
+- **Optional CRD:** check the RESTMapper at startup. Register `Owns()` only when the CRD exists,
+  otherwise the manager fails to start. Without it, set `ArgoProjectReady=False`,
+  reason `CRDNotInstalled`.
+- **Spec mapping:**
+  - `sourceRepos` from `spec.argoCD.sourceRepos`.
+  - `destinations`: one entry per tenant namespace on `https://kubernetes.default.svc`.
+  - `clusterResourceWhitelist` left empty: no cluster-scoped objects.
+  - `namespaceResourceBlacklist`: `ResourceQuota`, `LimitRange`, `NetworkPolicy`, so a tenant can't
+    use Argo to replace what this operator manages.
+- **Argo's finalizer:** `resources-finalizer.argocd.argoproj.io` keeps a project until no Application
+  references it. If you set it, Tenant deletion leaves the AppProject in Terminating until the
+  tenant's Applications are gone. Decide in an ADR.
+- **One owner:** if Argo already manages AppProjects from git, don't define this one there too;
+  self-heal and the operator would overwrite each other.
+
+### 9.2 Vault policy and role (phase 5)
+
+```mermaid
+flowchart TD
+    S["Reconcile"] --> D{"Tenant being deleted?"}
+    D -->|yes| F["Delete role, then policy<br/>(names from status)"]
+    F --> FE{"Vault reachable?"}
+    FE -->|no| W["Keep finalizer<br/>VaultReady=False<br/>return error (backoff)"]
+    FE -->|yes| RF["Remove finalizer<br/>vault-cleanup"]
+    D -->|no| EN{"spec.vault.enabled?"}
+    EN -->|no| CL["Delete role and policy<br/>clear status, remove finalizer"]
+    EN -->|yes| AF["Add finalizer first"]
+    AF --> PUT["PutPolicy tenant-name<br/>write auth/kubernetes/role/tenant-name"]
+    PUT --> ST["Record names in status<br/>VaultReady=True<br/>RequeueAfter 10m (drift)"]
+```
+
+- **Library:** `github.com/hashicorp/vault/api` (`vault/sdk` is for writing plugins). Log in with
+  Kubernetes auth through `api/auth/kubernetes`, never a static token
+  ([Vault Kubernetes auth](https://developer.hashicorp.com/vault/docs/auth/kubernetes)).
+- **Interface first:** `EnsurePolicy`, `EnsureRole`, `Delete` in a small `vault.Client` interface; the
+  real one wraps the API client, the fake one records calls for tests.
+- **Idempotent writes:**
+  - Policy: `Sys().PutPolicyWithContext(ctx, name, rules)`
+    ([vault/api](https://pkg.go.dev/github.com/hashicorp/vault/api)).
+  - Role: write `auth/kubernetes/role/<name>` with `bound_service_account_names`,
+    `bound_service_account_namespaces` (the tenant namespaces) and `token_policies`
+    ([Kubernetes auth API](https://developer.hashicorp.com/vault/api-docs/auth/kubernetes)).
+- **Ownership:** Vault can't store an owner. Only ever touch names with the `tenant-` prefix, record
+  them in status, and give the operator a Vault policy limited to `sys/policies/acl/tenant-*` and
+  `auth/kubernetes/role/tenant-*`. A bug then cannot reach anything else.
+- **Drift:** nothing notifies you about edits in Vault. Re-apply on `RequeueAfter` (e.g. 10 minutes).
+- **Timeouts:** wrap every call in `context.WithTimeout`; tell retryable errors (network, 5xx) from
+  permanent ones (403, bad input) with typed errors, and put the reason in `VaultReady`.
+- **Finalizer:** this is the case finalizers are for. Add it before the first write; remove it only
+  after the role and policy are gone. Document an escape hatch for a Vault that never comes back.

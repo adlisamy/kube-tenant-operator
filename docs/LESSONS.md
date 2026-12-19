@@ -29,3 +29,4 @@ One line per lesson. Details live in `lessons/NN-<phase>.md`.
 | L-2.10 | 2 | Write the success status once, at the end of `Reconcile`, after every step succeeded. | [2](lessons/02-reconcile-mvp.md) |
 | L-2.11 | 2 | When one child depends on another, reconcile the dependency first. | [2](lessons/02-reconcile-mvp.md) |
 | L-2.12 | 2 | A value derived from the spec must fit the limit it lives under; test the edge. | [2](lessons/02-reconcile-mvp.md) |
+| L-2.13 | 2 | Reads come from a cache that can be stale; NotFound on the last finalizer removal means done. | [2](lessons/02-reconcile-mvp.md) |

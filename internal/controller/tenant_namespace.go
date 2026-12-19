@@ -201,7 +201,7 @@ func (r *TenantReconciler) updateNamespaceStatus(ctx context.Context, tenant *pl
 	}
 	slices.Sort(tenant.Status.Namespaces)
 	tenant.Status.ObservedGeneration = tenant.Generation
-	r.setConditions(tenant, metav1.ConditionTrue, reasonReconciled, "Namespaces and their quotas are reconciled")
+	r.setConditions(tenant, metav1.ConditionTrue, reasonReconciled, "Namespaces and their child objects are reconciled")
 	return r.patchStatus(ctx, before, tenant)
 }
 
@@ -226,8 +226,8 @@ func (r *TenantReconciler) markFailed(ctx context.Context, tenant *platformv1alp
 	return r.patchStatus(ctx, before, tenant)
 }
 
-// setConditions sets NamespacesReady and Ready together. Namespaces are the only component so far;
-// Ready will become the summary of every component condition in later phases.
+// setConditions sets NamespacesReady and Ready together. Namespaces and their child objects are the
+// only component so far; Ready will become the summary of every component condition in later phases.
 func (r *TenantReconciler) setConditions(tenant *platformv1alpha1.Tenant, status metav1.ConditionStatus, reason, message string) {
 	for _, conditionType := range []string{platformv1alpha1.ConditionNamespacesReady, platformv1alpha1.ConditionReady} {
 		meta.SetStatusCondition(&tenant.Status.Conditions, metav1.Condition{
